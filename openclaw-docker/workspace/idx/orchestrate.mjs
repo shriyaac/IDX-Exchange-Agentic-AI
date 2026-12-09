@@ -8,13 +8,18 @@
 //   marketStatsAgent     -> Week 5 market_stats.py (california_sold)
 //   recommendationAgent  -> Week 7 recommend.py (uses the session's last search results)
 //   ragAgent             -> Week 8 rag.py
-//   emailDraftAgent      -> writes a draft email from the last results (sending is Week 11)
+//   emailDraftAgent      -> drafts an email (listings or the weekly market report); it is only
+//                           sent after the user replies "send it" (Week 11, email.mjs)
+//
+// Week 11 safety guardrails (guardrails.mjs) are checked before any agent runs:
+//   bulk export requests are refused, emails need explicit approval, secrets are redacted.
 //
 // Changes from the handbook:
 //   - classifyIntent uses keyword rules instead of an AI call, so routing costs no Gemini requests
 //   - the city is matched against the real city names in the database (the Week 2 parser
 //     would read "Pasadena and tell me whether prices are rising" as the city)
-//   - the switch has an "email" case for emailDraftAgent (listed in the handbook's registry)
+//   - the switch has an "email" case for emailDraftAgent (listed in the handbook's registry),
+//     plus Week 11's "approve", "cancel" and "blocked" cases
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -23,6 +28,8 @@ import { parsePropertyQuery } from "./parse-query.mjs";
 import { searchActiveListings } from "./queries.mjs";
 import { getSession, updateSession } from "./sessions.mjs";
 import { query, closePool } from "./db.mjs";
+import { queueDraft, approveAndSend, cancelDraft } from "./email.mjs";
+import { isBulkExportRequest, EXPORT_REFUSAL, redact } from "./guardrails.mjs";
 
 const HERE = path.dirname(new URL(import.meta.url).pathname);
 const run = promisify(execFile);
@@ -78,12 +85,20 @@ function pickPosition(text) {
 const money = n => (n == null ? "?" : "$" + Number(n).toLocaleString("en-US"));
 
 // ---------- 1. classifyIntent ----------
-// Returns "search" | "market" | "recommend" | "knowledge" | "email" | "mixed" | "unknown"
+// Returns "search" | "market" | "recommend" | "knowledge" | "email" | "mixed" | "unknown",
+// or Week 11's "blocked" (bulk export), "approve" ("send it") and "cancel"
 export async function classifyIntent(text) {
   const t = text.toLowerCase();
+
+  // Week 11 guardrails come first
+  if (isBulkExportRequest(text)) return "blocked";
+  // Approval only counts when it is the whole message ("send it"), never part of a longer one.
+  if (/^\s*(yes[,!.]?\s*)?(please\s+)?(send( it| the email| email)?|approve( it)?|confirm|go ahead and send( it)?)\s*(please)?[.!]*\s*$/i.test(text)) return "approve";
+  if (/^\s*(cancel|discard|don'?t send( it)?|do not send( it)?|delete (the )?draft)\b[^]{0,20}$/i.test(text)) return "cancel";
+
   const city = await findCity(text);
 
-  const wantsEmail = /\b(e-?mail|draft)\b/.test(t);
+  const wantsEmail = /\b(e-?mail|draft)\b/.test(t) || /\b(market|weekly) report\b/.test(t);
   const wantsRecommend =
     /\b(similar|recommend\w*|comparable to)\b/.test(t) ||
     /\blike (the |that |this |it\b|#|mls|number )/.test(t) ||
@@ -159,8 +174,24 @@ export async function ragAgent(text) {
   return { response: await runPython("rag.py", ["ask", text]) };
 }
 
+// Week 11: drafts the email and shows a preview. Nothing is sent until the user replies "send it".
 export async function emailDraftAgent(text, userId) {
   const s = getSession(userId);
+  const to = text.match(/[^\s@,;<>]+@[^\s@,;<>]+\.[a-z]{2,}/i)?.[0] || null;   // recipient typed in the message
+
+  // Weekly market report (california_sold)
+  if (/\breport\b/i.test(text)) {
+    const city = (await findCity(text)) || s.city;
+    if (!city) return { response: "Which city should the market report cover? For example: 'email me the weekly market report for Irvine'." };
+    const out = await runPython("market_report.py", [city, "--json"]);
+    let report;
+    try { report = JSON.parse(out); } catch { return { response: out }; }
+    if (report.error) return { response: report.error };
+    const preview = report.text.split("\n").slice(2).join("\n");   // the subject is already shown above it
+    return { response: await queueDraft(userId, to, report.subject, report.html, preview) };
+  }
+
+  // Listing summary from the last search
   const homes = s.lastResults || [];
   if (homes.length === 0) {
     return { response: "There are no listings to put in an email yet. Search first, e.g. 'homes in Pasadena under $1.2M'." };
@@ -171,21 +202,19 @@ export async function emailDraftAgent(text, userId) {
     (h.beds != null ? `, ${h.beds} bd / ${h.baths ?? "?"} ba` : "") +
     (h.sqft != null ? `, ${Number(h.sqft).toLocaleString("en-US")} sq ft` : "") +
     (h.mls ? ` (MLS# ${h.mls})` : ""));
-  return {
-    response: [
-      `Subject: ${homes.length} home${homes.length === 1 ? "" : "s"} for sale in ${city}`,
-      "",
-      "Hi,",
-      "",
-      `Here ${homes.length === 1 ? "is 1 active listing" : `are ${homes.length} active listings`} in ${city} that fit what you're looking for:`,
-      "",
-      ...lines,
-      "",
-      "Let me know if you'd like more details or to schedule a showing.",
-      "",
-      "(Draft only - nothing was sent. Sending email is added in Week 11.)",
-    ].join("\n"),
-  };
+  const subject = `${homes.length} home${homes.length === 1 ? "" : "s"} for sale in ${city}`;
+  const bodyText = [
+    "Hi,",
+    "",
+    `Here ${homes.length === 1 ? "is 1 active listing" : `are ${homes.length} active listings`} in ${city} that fit what you're looking for:`,
+    "",
+    ...lines,
+    "",
+    "Let me know if you'd like more details or to schedule a showing.",
+  ].join("\n");
+  const esc = x => x.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const html = `<div style="font-family:Arial,sans-serif;">${esc(bodyText).replace(/\n/g, "<br>")}</div>`;
+  return { response: await queueDraft(userId, to, subject, html, bodyText) };
 }
 
 // ---------- 3. combine "mixed" answers (handbook: formatCombinedResponse) ----------
@@ -224,6 +253,15 @@ export async function orchestrate(text, userId) {
       break;
     case "email":
       result = await emailDraftAgent(text, userId);
+      break;
+    case "approve":
+      result = { response: await approveAndSend(userId) };
+      break;
+    case "cancel":
+      result = { response: cancelDraft(userId) };
+      break;
+    case "blocked":
+      result = { response: EXPORT_REFUSAL };
       break;
     case "mixed": {
       const [listings, stats] = await Promise.all([
@@ -266,7 +304,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       console.log(formatAsText(result));
     }
   } catch (err) {
-    console.error("Orchestration error: " + err.message);
+    console.error("Orchestration error: " + redact(err.message));
     process.exitCode = 1;
   } finally {
     await closePool();

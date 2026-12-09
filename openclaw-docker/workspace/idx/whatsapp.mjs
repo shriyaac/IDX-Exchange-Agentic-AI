@@ -12,6 +12,7 @@
 //     the columns line up on a phone
 import { orchestrate } from "./orchestrate.mjs";
 import { closePool } from "./db.mjs";
+import { redact } from "./guardrails.mjs";
 
 // OpenClaw's WhatsApp channel shows "typing..." on its own while the agent works.
 async function sendTypingIndicator(userId) {}
@@ -25,7 +26,7 @@ export async function onWhatsAppMessage(message, userId) {
     const result = await orchestrate(message, userId);
     return formatForWhatsApp(result);
   } catch (err) {
-    console.error("Orchestration error:", err);
+    console.error("Orchestration error: " + redact(err?.stack || err));   // Week 11: never log secrets
     return "Sorry, I hit an issue. Please try again.";
   }
 }
