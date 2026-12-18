@@ -3,8 +3,12 @@
 // Reads one message, decides which agent should answer it (classifyIntent), runs that
 // agent - or two agents at once for "mixed" questions - and returns one combined answer.
 //
-// The five agents are the tools built in Weeks 3-8:
-//   propertySearchAgent  -> Week 2 parser + Week 3 searchActiveListings (rets_property)
+// The agents are the tools built in Weeks 3-8:
+//   propertySearchAgent  -> Week 2 parser + Week 3 searchActiveListings (rets_property);
+//                           remembers the last search, so follow-ups like "only ones with a pool"
+//                           refine it (Week 4 conversational memory)
+//   semanticSearchAgent  -> Week 6 embeddings: free-text descriptions ("quiet home with a big
+//                           backyard") ranked by meaning, then filtered by price/beds
 //   marketStatsAgent     -> Week 5 market_stats.py (california_sold)
 //   recommendationAgent  -> Week 7 recommend.py (uses the session's last search results)
 //   ragAgent             -> Week 8 rag.py
@@ -19,7 +23,8 @@
 //   - the city is matched against the real city names in the database (the Week 2 parser
 //     would read "Pasadena and tell me whether prices are rising" as the city)
 //   - the switch has an "email" case for emailDraftAgent (listed in the handbook's registry),
-//     plus Week 11's "approve", "cancel" and "blocked" cases
+//     plus Week 11's "approve", "cancel" and "blocked" cases, and Week 12's "semantic",
+//     "more" and "reset" cases (semantic search and multi-turn memory through the orchestrator)
 import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -84,17 +89,60 @@ function pickPosition(text) {
 
 const money = n => (n == null ? "?" : "$" + Number(n).toLocaleString("en-US"));
 
+// Words that describe a home's style or feel. These go to semantic search (Week 6),
+// because they live in the listing description (L_Remarks), not in a database column.
+const DESCRIPTIVE = /\b(quiet|cozy|charming|modern|contemporary|renovated|remodel(ed)?|updated|upgraded|spacious|bright|sunny|light[- ]filled|natural light|open (floor )?plan|open concept|back ?yard|big yard|large yard|garden|ocean|mountain|canyon|hillside|craftsman|spanish|mediterranean|mid[- ]century|victorian|ranch[- ]style|family[- ]friendly|(good|great|top) schools|walkable|walking distance|private|secluded|luxury|luxurious|gourmet|chef'?s kitchen|hardwood|vaulted|high ceilings|move[- ]in ready|turnkey|fixer|peaceful|tranquil|resort|entertaining|character)\b/;
+
+// Follow-up words that change the last search ("only ones with a pool", "what about condos").
+const REFINE = /\b(only|just|with|without|under|below|less than|at least|more than|over|instead|what about|how about|cheaper|bigger|larger|smaller|pool|view|condos?|townhomes?|townhouses?|single family|bed(room)?s?|bath(room)?s?|sq ?ft|square feet|budget)\b/;
+
+// Parses the filters in a message: the Week 2 parser, plus "less than / below / up to $X".
+async function parseFilters(text) {
+  const f = await parsePropertyQuery(text);
+  const m = !f.maxPrice && text.match(/\b(?:less than|below|max(?:imum)?|up to|no more than|cheaper than)\s*\$?([\d,.]+)\s*(k|m|million)?\b/i);
+  if (m) {
+    let n = Number(m[1].replace(/,/g, ""));
+    const unit = (m[2] || "").toLowerCase();
+    if (unit === "k") n *= 1000;
+    if (unit === "m" || unit === "million") n *= 1_000_000;
+    if (n > 0) f.maxPrice = n;
+  }
+  return f;
+}
+
+const describeFilters = f =>
+  Object.entries(f).filter(([, v]) => v != null).map(([k, v]) => `${k}=${v}`).join(", ");
+
+// Remembers results so "homes like the first one" and "draft an email" can use them.
+function rememberResults(userId, listings, filters, page = 1) {
+  updateSession(userId, {
+    city: filters.city,
+    lastFilters: filters,
+    page,
+    lastResults: listings.map(l => ({
+      id: l.L_ListingID, mls: l.L_DisplayId, address: l.L_Address, city: l.L_City,
+      price: l.price, beds: l.beds, baths: l.baths, sqft: l.sqft, dom: l.DaysOnMarket,
+    })),
+  });
+}
+
 // ---------- 1. classifyIntent ----------
 // Returns "search" | "market" | "recommend" | "knowledge" | "email" | "mixed" | "unknown",
-// or Week 11's "blocked" (bulk export), "approve" ("send it") and "cancel"
-export async function classifyIntent(text) {
-  const t = text.toLowerCase();
+// Week 11's "blocked" (bulk export), "approve" ("send it") and "cancel",
+// or Week 12's "semantic", "more" and "reset".
+// `session` is the user's saved session; it lets short follow-ups refine the last search.
+export async function classifyIntent(text, session = {}) {
+  // "what's" / "whats" -> "what is", so "What's a list-to-close ratio?" reads like "What is ..."
+  const t = text.toLowerCase().replace(/\b(what|how|which)[’']?s\b/g, "$1 is");
 
   // Week 11 guardrails come first
   if (isBulkExportRequest(text)) return "blocked";
   // Approval only counts when it is the whole message ("send it"), never part of a longer one.
   if (/^\s*(yes[,!.]?\s*)?(please\s+)?(send( it| the email| email)?|approve( it)?|confirm|go ahead and send( it)?)\s*(please)?[.!]*\s*$/i.test(text)) return "approve";
   if (/^\s*(cancel|discard|don'?t send( it)?|do not send( it)?|delete (the )?draft)\b[^]{0,20}$/i.test(text)) return "cancel";
+
+  if (/^\s*(start over|new search|reset|clear( search)?)\b/i.test(text)) return "reset";
+  if (session.lastFilters && /^\s*(more|next|show more|next page|more results|show me more)\s*[.!]*\s*$/i.test(text)) return "more";
 
   const city = await findCity(text);
 
@@ -120,35 +168,102 @@ export async function classifyIntent(text) {
   if (wantsSearch && wantsMarket) return "mixed";
   if (wantsKnowledge && !city) return "knowledge";
   if (wantsMarket) return "market";
-  if (wantsSearch) return "search";
+  if (wantsSearch) return DESCRIPTIVE.test(t) ? "semantic" : "search";
+  if (session.lastFilters && (REFINE.test(t) || city)) return "search";   // follow-up to the last search
   if (wantsKnowledge) return "knowledge";
   return "unknown";
 }
 
 // ---------- 2. the five agents ----------
 
-export async function propertySearchAgent(text, userId) {
-  const filters = await parsePropertyQuery(text);
-  filters.city = await findCity(text);              // the real city name, not the parser's guess
+// page 2, 3... come from "more". Follow-ups without a new city keep the last search's filters
+// and add the new ones (Week 4's conversational memory, now through the orchestrator).
+export async function propertySearchAgent(text, userId, page = 1) {
+  const prev = getSession(userId).lastFilters;
+  let filters, refined = false;
+  if (page > 1 && prev) {
+    filters = prev;
+  } else {
+    const parsed = await parseFilters(text);
+    const city = await findCity(text);              // the real city name, not the parser's guess
+    refined = Boolean(prev) && (!city || /^\s*(what about|how about|and|also|now|only|just|instead)\b/i.test(text));
+    if (refined) {
+      filters = { ...prev };
+      for (const [k, v] of Object.entries(parsed)) if (v != null && k !== "city") filters[k] = v;
+      if (city) filters.city = city;
+    } else {
+      filters = { ...parsed, city };
+    }
+  }
   if (!filters.city) {
     return { response: "Which city are you looking in? For example: 'homes in Irvine under $1.5M'." };
   }
-  const rows = await searchActiveListings(filters, 1, 10);
+  // Fetch enough rows to skip duplicates, then show 5 per page (never more than 50 rows).
+  const rows = await searchActiveListings(filters, 1, Math.min(50, page * 10));
   const seen = new Set();
-  const listings = rows.filter(r => !seen.has(r.L_ListingID) && seen.add(r.L_ListingID)).slice(0, 5);
-  updateSession(userId, {
-    city: filters.city,
-    lastResults: listings.map(l => ({
-      id: l.L_ListingID, mls: l.L_DisplayId, address: l.L_Address, city: l.L_City,
-      price: l.price, beds: l.beds, baths: l.baths, sqft: l.sqft, dom: l.DaysOnMarket,
-    })),
-  });
-  const shown = Object.entries(filters).filter(([, v]) => v != null).map(([k, v]) => `${k}=${v}`).join(", ");
+  const unique = rows.filter(r => !seen.has(r.L_ListingID) && seen.add(r.L_ListingID));
+  const listings = unique.slice((page - 1) * 5, page * 5);
+  if (listings.length) rememberResults(userId, listings, filters, page);
+  else updateSession(userId, { lastFilters: filters, page });
+  const shown = describeFilters(filters);
+  const lead = page > 1 ? `More results (page ${page})` : refined ? "Updated your last search" : "Searched active listings";
   return {
     listings,
     response: listings.length
-      ? `Searched active listings with ${shown}, cheapest first.`
-      : `No active listings match ${shown}. Try a higher budget or fewer filters.`,
+      ? `${lead} with ${shown}, cheapest first.`
+      : page > 1 ? "No more listings for this search."
+        : `No active listings match ${shown}. Try a higher budget or fewer filters, or say 'start over'.`,
+  };
+}
+
+// Week 12: semantic search through the orchestrator. Ranks the city's listings by how well
+// their descriptions match the message (Week 6 embeddings), then keeps the ones that also
+// pass any price/bed/bath/type filters in the message.
+export async function semanticSearchAgent(text, userId) {
+  const filters = await parseFilters(text);
+  filters.city = (await findCity(text)) || getSession(userId).city || null;
+  if (!filters.city) {
+    return { response: "Which city? For example: 'a quiet home with a big backyard in Irvine'." };
+  }
+  const out = await runPython("semantic_search.py", ["--json", "200", filters.city, text]);
+  let ranked;
+  try { ranked = JSON.parse(out); } catch { return { response: out }; }
+  if (ranked.error === "no_embeddings") {
+    const plain = await propertySearchAgent(text, userId);
+    return { ...plain, response: plain.response + `\n\n(Semantic search is set up for Irvine, Pasadena, Malibu, Big Bear Lake and Palm Springs, so this is a regular search for ${filters.city}.)` };
+  }
+  const ids = ranked.map(r => r.id);
+  const score = Object.fromEntries(ranked.map(r => [r.id, r.score]));
+  if (ids.length === 0) return { response: "No listings to compare yet for " + filters.city + "." };
+
+  let sql = `SELECT L_ListingID, L_DisplayId, L_Address, L_City, L_SystemPrice AS price, L_Keyword2 AS beds,
+                    LM_Dec_3 AS baths, LM_Int2_3 AS sqft, L_Type_ AS type, DaysOnMarket, L_Remarks
+             FROM rets_property WHERE L_Status = 'Active' AND L_ListingID IN (${ids.map(() => "?").join(",")})`;
+  const params = [...ids];
+  if (filters.maxPrice) { sql += " AND L_SystemPrice <= ?"; params.push(filters.maxPrice); }
+  if (filters.beds)     { sql += " AND L_Keyword2 >= ?";    params.push(filters.beds); }
+  if (filters.baths)    { sql += " AND LM_Dec_3 >= ?";      params.push(filters.baths); }
+  if (filters.sqft)     { sql += " AND LM_Int2_3 >= ?";     params.push(filters.sqft); }
+  if (filters.type)     { sql += " AND L_Type_ = ?";        params.push(filters.type); }
+  if (filters.pool)     { sql += " AND PoolPrivateYN = ?";  params.push(filters.pool); }
+  sql += ` ORDER BY FIELD(L_ListingID, ${ids.map(() => "?").join(",")}) LIMIT 50`;
+  params.push(...ids);
+  const rows = await query(sql, params);
+
+  const seen = new Set();
+  const listings = rows.filter(r => !seen.has(String(r.L_ListingID)) && seen.add(String(r.L_ListingID))).slice(0, 5)
+    .map(r => {
+      const remarks = String(r.L_Remarks || "").replace(/\s+/g, " ").trim();
+      return { ...r, match: score[String(r.L_ListingID)], snippet: remarks.slice(0, 140) + (remarks.length > 140 ? "..." : "") };
+    });
+  const structured = { ...filters, hasView: null };
+  if (listings.length) rememberResults(userId, listings, structured);
+  const extra = describeFilters({ ...structured, city: null });
+  return {
+    listings,
+    response: listings.length
+      ? `Best matches by description in ${filters.city} (semantic search${extra ? `, filtered by ${extra}` : ""}).`
+      : `No listings in ${filters.city} match both the description and ${extra}. Try fewer filters.`,
   };
 }
 
@@ -227,11 +342,21 @@ export function formatCombinedResponse(listings, stats) {
 
 // ---------- 4. orchestrate (handbook) ----------
 export async function orchestrate(text, userId) {
-  const intent = await classifyIntent(text);
+  const intent = await classifyIntent(text, getSession(userId));
   let result;
   switch (intent) {
     case "search":
       result = await propertySearchAgent(text, userId);
+      break;
+    case "semantic":
+      result = await semanticSearchAgent(text, userId);
+      break;
+    case "more":
+      result = await propertySearchAgent(text, userId, (getSession(userId).page || 1) + 1);
+      break;
+    case "reset":
+      updateSession(userId, { lastFilters: null, lastResults: [], page: 1 });
+      result = { response: "Okay, starting a new search. Which city are you looking in?" };
       break;
     case "market":
       result = await marketStatsAgent(text);
@@ -285,7 +410,8 @@ export function formatAsText(result) {
     parts.push(`${i + 1}. ${l.L_Address || "(address not listed)"}, ${l.L_City}\n` +
       `   ${money(l.price)} | ${l.beds ?? "?"} bd / ${l.baths ?? "?"} ba | ` +
       `${l.sqft != null ? Number(l.sqft).toLocaleString("en-US") : "?"} sq ft | ` +
-      `${l.DaysOnMarket ?? "?"} days on market | MLS# ${l.L_DisplayId}`);
+      `${l.DaysOnMarket ?? "?"} days on market | MLS# ${l.L_DisplayId}` +
+      (l.match != null ? `\n   ${Math.round(l.match * 100)}% match: "${l.snippet}"` : ""));
   });
   const rest = result.listings?.length ? result.response.split("\n\n").slice(1).join("\n\n") : result.response;
   if (rest) parts.push(rest);

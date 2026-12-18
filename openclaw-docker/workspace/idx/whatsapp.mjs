@@ -49,10 +49,13 @@ export function formatForWhatsApp(result) {
     const cards = result.listings.slice(0, 5).map(l =>
       `🏠 *${l.L_Address || "Address not listed"}, ${l.L_City}*\n` +
       `💰 $${num(l.price)} | 🛏 ${num(l.beds)}bd/${num(l.baths)}ba | 📐 ${num(l.sqft)} sqft\n` +
-      `📅 ${num(l.DaysOnMarket)} days on market | MLS# ${l.L_DisplayId}`
+      `📅 ${num(l.DaysOnMarket)} days on market | MLS# ${l.L_DisplayId}` +
+      (l.match != null ? `\n✨ ${Math.round(l.match * 100)}% match: _${l.snippet}_` : "")   // semantic search results
     ).join("\n\n");
-    const rest = (result.response || "").split("\n\n").slice(1).join("\n\n");   // e.g. the market trend in a "mixed" answer
-    return rest ? `${cards}\n\n${monospaceTables(rest)}` : cards;
+    const [lead, ...more] = (result.response || "").split("\n\n");
+    const header = lead ? `🔎 ${lead}\n\n` : "";                       // e.g. "Updated your last search with ..."
+    const rest = more.join("\n\n");                                     // e.g. the market trend in a "mixed" answer
+    return header + cards + (rest ? `\n\n${monospaceTables(rest)}` : "");
   }
   return result.response ? monospaceTables(result.response) : "No results found.";
 }

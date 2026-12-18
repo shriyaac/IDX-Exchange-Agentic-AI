@@ -1,12 +1,13 @@
 ---
 name: orchestrator
-description: Main entry point for every real-estate message, including WhatsApp (home search, market stats or trends, homes like a listing, what a term or column means, drafting or sending an email, weekly market reports, or several of these at once). Use this first, before any other real-estate skill.
+description: Main entry point for every real-estate message, including WhatsApp (home search and follow-ups like "only ones with a pool" or "more", descriptions like "a quiet home with a big backyard", market stats or trends, homes like a listing, what a term or column means, drafting or sending an email, weekly market reports, or several of these at once). Use this first, before any other real-estate skill.
 ---
 
-# Orchestrator + WhatsApp layer + email approval (Weeks 9-11)
+# Orchestrator + WhatsApp layer + email approval (Weeks 9-12)
 
 Use this skill for every real-estate message, from WhatsApp or the dashboard. It decides
-which agent answers (search, market stats, recommendations, RAG knowledge, email),
+which agent answers (search, semantic search, market stats, recommendations, RAG knowledge,
+email), remembers the last search so short follow-ups refine it,
 combines answers when a message asks for more than one thing, and formats the reply
 for WhatsApp.
 

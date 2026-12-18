@@ -1,7 +1,9 @@
 # Week 6: semantic property search (handbook: "Cosine Similarity Search").
 #   python3 semantic_search.py 'Irvine' 'charming craftsman with mountain views'
+#   python3 semantic_search.py --json 200 'Irvine' '...'   -> top 200 as JSON (used by the Week 9 orchestrator)
 # Turns the description into an embedding, compares it with every saved listing
 # embedding for that city (cosine similarity), and prints the 5 closest listings.
+import json
 import os
 import sys
 
@@ -68,7 +70,24 @@ def main(city: str, query: str) -> None:
         print(f"   \"{snippet}\"\n" if snippet else "   (no description)\n")
 
 
+def rank_json(city: str, query: str, top_k: int) -> None:
+    """Week 12: print the top_k (listing id, score) pairs as JSON, so the orchestrator can
+    combine semantic ranking with structured filters like price and bedrooms."""
+    path = store_path(city)
+    if not os.path.exists(path):
+        print(json.dumps({"error": "no_embeddings", "city": city}))
+        return
+    saved = np.load(path)
+    query_vec = np.array(get_embedding(query)).reshape(1, -1)
+    sims = cosine_similarity(query_vec, saved["vectors"])[0]
+    order = np.argsort(-sims)[:top_k]
+    print(json.dumps([{"id": str(saved["ids"][i]), "score": round(float(sims[i]), 4)} for i in order]))
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 4 and sys.argv[1] == "--json":
+        rank_json(sys.argv[3], " ".join(sys.argv[4:]), int(sys.argv[2]))
+        sys.exit(0)
     if len(sys.argv) < 3:
         print("Usage: python3 semantic_search.py '<City>' '<description>'")
         sys.exit(1)
